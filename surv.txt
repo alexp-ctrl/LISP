@@ -1,0 +1,253 @@
+; ====================================================================
+;;  SURVEY.LSP  --  v25.5 (Professional Office Suite - Final Standard)
+; ====================================================================
+(vl-load-com)
+
+;; --------------------------------------------------------------------
+;;  0. GLOBAL INITIALIZATION (Safety for New Users)
+;; --------------------------------------------------------------------
+(defun sep_init_globals ()
+  ;; LT-safe nil guards
+  (setq _SEP_ELEV_LAYER "SURV_SPOT_ELEV")
+  (if (not _SEP_MODE)         (setq _SEP_MODE         "C"))
+  (if (not _SEP_FMT)          (setq _SEP_FMT          "A"))
+  (if (not _SEP_PRE)          (setq _SEP_PRE           ""))
+  (if (not _SEP_SUF)          (setq _SEP_SUF           ""))
+  (if (not _SEP_FILTER_LAYER)  (setq _SEP_FILTER_LAYER  ""))
+  (if (not _SEP_ASSET_IDX)     (setq _SEP_ASSET_IDX     "0"))
+  (if (not _SEP_STYLE)         (setq _SEP_STYLE         "Standard"))
+  (if (not _SEP_PREC)          (setq _SEP_PREC           2))
+  (if (not _SEP_TH)            (setq _SEP_TH             6.0))
+  (if (not _SEP_HEATMAP)       (setq _SEP_HEATMAP        nil))
+  (if (not _SEP_UNITS_FEET)    (setq _SEP_UNITS_FEET     nil))
+  (if (not _SEP_ZMIN)          (setq _SEP_ZMIN           nil))
+
+  ;; Directory memory
+  (setq _SEP_LAST_DIR (getvar "DWGPREFIX"))
+  (if (not _SEP_LAST_DIR) (setq _SEP_LAST_DIR "C:\\"))
+  (if (not (wcmatch _SEP_LAST_DIR "*\\"))
+    (setq _SEP_LAST_DIR (strcat _SEP_LAST_DIR "\\"))
+  )
+
+  ;; Build SEP_ASSET_DOT block (LT-safe solid dot via bulge LWPOLYLINE)
+  (if (tblsearch "BLOCK" "SEP_ASSET_DOT")
+    (command "_.PURGE" "_B" "SEP_ASSET_DOT" "_N")
+  )
+  (entmake (list '(0 . "BLOCK") '(2 . "SEP_ASSET_DOT") '(70 . 0) '(10 0.0 0.0 0.0)))
+  (entmake
+    (list
+      '(0   . "LWPOLYLINE")
+      '(100 . "AcDbEntity")
+      '(8   . "0")
+      '(62  . 1)
+      '(100 . "AcDbPolyline")
+      '(90  . 2)
+      '(70  . 1)
+      '(43  . 1.5)
+      (cons 10 '(-1.5 0.0))
+      '(42  . 1.0)
+      (cons 10 '(1.5  0.0))
+      '(42  . 1.0)
+    )
+  )
+  (entmake '((0 . "ENDBLK")))
+  (princ)
+)
+(sep_init_globals)
+
+;; --------------------------------------------------------------------
+;;  1. UTILITIES
+;; --------------------------------------------------------------------
+
+(defun sep_fix_path (p)
+  (if (and p (stringp p) (/= p ""))
+    (if (wcmatch p "*\\") p (strcat p "\\"))
+    (getvar "DWGPREFIX")
+  )
+)
+
+(defun sep_style_list (/ s result)
+  (setq result '())
+  (setq s (tblnext "STYLE" T))
+  (while s
+    (setq result (cons (cdr (assoc 2 s)) result))
+    (setq s (tblnext "STYLE"))
+  )
+  result
+)
+
+(defun sep_load_lt (lt)
+  (if (not (tblsearch "LTYPE" lt))
+    (vl-catch-all-apply 'vla-load 
+      (list (vla-get-Linetypes (vla-get-ActiveDocument (vlax-get-acad-object))) lt "acad.lin")
+    )
+  )
+)
+
+(defun sep_parse_label (str / val)
+  (if (not str) (setq str ""))
+  (if (wcmatch str "*;*") (setq str (substr str (+ (vl-string-search ";" str) 2))))
+  (while (vl-string-search " - " str) (setq str (vl-string-subst "" " - " str)))
+  (setq val (distof str 4))
+  (if (not val) (setq val (distof str 2)))
+  val
+)
+
+(defun sep_get_elev_from_ent (msg / sel ent ed val)
+  (setq sel (entsel msg))
+  (if sel
+    (progn
+      (setq ent (car sel) ed (entget ent))
+      (cond
+        ((= (cdr (assoc 0 ed)) "POINT") (setq val (caddr (assoc 10 ed))))
+        ((= (cdr (assoc 0 ed)) "INSERT") (setq val (caddr (assoc 10 ed))))
+        ((member (cdr (assoc 0 ed)) '("MTEXT" "TEXT")) (setq val (sep_parse_label (cdr (assoc 1 ed)))))
+        ((= (cdr (assoc 0 ed)) "MULTILEADER") (setq val (sep_parse_label (cdr (assoc 304 ed)))))
+        (T (setq val nil))
+      )
+    )
+  )
+  val
+)
+
+(defun sep_get_dynamic_rgb (z zmin zmax / range pct)
+  (if (or (not _SEP_HEATMAP) (equal zmin zmax 0.001))
+    nil
+    (progn
+      (setq range (- zmax zmin) pct (/ (- z zmin) range))
+      (cond
+        ((< pct 0.2) 16711680)
+        ((< pct 0.4) 16753920)
+        ((< pct 0.6) 16776960)
+        ((< pct 0.8) 65280)
+        (T 255)
+      )
+    )
+  )
+)
+
+;; --------------------------------------------------------------------
+;;  2. SMART ASSET CALLOUT (2-Click Block Fix)
+;; --------------------------------------------------------------------
+
+(defun sep_asset_callout (idx / pt1 pt2 lay txt bname rel_pt2 old_os old_echo old_lay ss_temp land_pt delta land_len t_just)
+  (cond
+    ((= idx "0") (setq lay "EXIST-UTILITY" txt "D.S."))
+    ((= idx "1") (setq lay "EXIST-UTILITY" txt "METER (ELEC/GAS)"))
+    ((= idx "2") (setq lay "EXIST-UTILITY" txt "IRRIGATION BOX"))
+    ((= idx "3") (setq lay "EXIST-ELEC"    txt "LIGHT"))
+    ((= idx "4") (setq lay "EXIST-ELEC"    txt "OUTLET (GFI)"))
+    ((= idx "5") (setq lay "EXIST-ARCH"    txt "VENT"))
+    ((= idx "6") (setq lay "EXIST-ARCH"    txt "SIDING CHANGE"))
+  )
+  (princ (strcat "\nPick " txt " Location: "))
+  (setq pt1 (getpoint))
+  (if pt1
+    (progn
+      (princ (strcat "\nPick Text Position for '" txt "': "))
+      (setq pt2 (getpoint pt1))
+      (if pt2
+        (progn
+          (setq old_echo (getvar "CMDECHO") old_os (getvar "OSMODE") old_lay (getvar "CLAYER"))
+          (setvar "CMDECHO" 0) (setvar "OSMODE" 0)
+          (setq delta (list (- (car pt2) (car pt1)) (- (cadr pt2) (cadr pt1)) 0.0))
+          (setq land_len (* _SEP_TH 1.5))
+          (if (> (car pt2) (car pt1))
+            (setq land_pt (list (+ (car delta) land_len) (cadr delta) 0.0) t_just "_ML")
+            (setq land_pt (list (- (car delta) land_len) (cadr delta) 0.0) t_just "_MR")
+          )
+          (if (not (tblsearch "LAYER" lay))
+            (entmakex (list '(0 . "LAYER") '(100 . "AcDbSymbolTableRecord") '(100 . "AcDbLayerTableRecord") (cons 2 lay) (cons 62 1) '(70 . 0)))
+          )
+          (setq bname (strcat "ASSET_" (rtos (getvar "CDATE") 2 6)))
+          (setq ss_temp (ssadd))
+          (command "_.INSERT" "SEP_ASSET_DOT" "0,0" "1" "1" "0") (ssadd (entlast) ss_temp)
+          (command "_.LINE" "0,0" delta "") (ssadd (entlast) ss_temp)
+          (command "_.LINE" delta land_pt "") (ssadd (entlast) ss_temp)
+          (command "_.MTEXT" land_pt "_H" _SEP_TH "_J" t_just land_pt txt "") (ssadd (entlast) ss_temp)
+          (command "_.BLOCK" bname "0,0,0" ss_temp "")
+          (command "_.INSERT" bname pt1 "1" "1" "0")
+          (command "_.CHANGE" (entlast) "" "_P" "_LA" lay "_C" "256" "")
+          (setvar "CLAYER" old_lay) (setvar "OSMODE" old_os) (setvar "CMDECHO" old_echo)
+          (princ "\nCallout placed.")
+        )
+      )
+    )
+  )
+  (princ)
+)
+
+;; --------------------------------------------------------------------
+;;  3. SMART SLOPE BLOCK TOOL
+;; --------------------------------------------------------------------
+
+(defun sep_slope_tool (/ p1 p2 z1 z2 dist slope ang bname old_os old_echo ss_slope th)
+  (setq z1 (sep_get_elev_from_ent "\nSelect HIGH Elevation: "))
+  (if (not z1) (setq z1 (getreal "\nEnter High Elevation: ")))
+  (if z1 (progn (setq z2 (sep_get_elev_from_ent "\nSelect LOW Elevation: "))
+      (if (not z2) (setq z2 (getreal "\nEnter Low Elevation: ")))
+      (if z2 (progn (princ "\nPick start (High): ") (setq p1 (getpoint)) (princ "\nPick end (Low): ") (setq p2 (getpoint p1))
+          (if (and p1 p2) (progn (setq dist (distance (list (car p1) (cadr p1)) (list (car p2) (cadr p2)))) (setq slope (* (/ (abs (- z1 z2)) dist) 100.0))
+              (setq ang (angle p1 p2) bname (strcat "SLOPE_" (rtos (getvar "CDATE") 2 6)) th _SEP_TH)
+              (setq old_os (getvar "OSMODE") old_echo (getvar "CMDECHO")) (setvar "OSMODE" 0) (setvar "CMDECHO" 0)
+              (setq ss_slope (ssadd)) (command "_.LINE" "0,0" (list dist 0 0) "") (ssadd (entlast) ss_slope)
+              (command "_.MTEXT" (list (/ dist 2.0) (* th 0.25) 0) "_H" th "_J" "_BC" (list (/ dist 2.0) (* th 0.25) 0) (strcat (rtos slope 2 1) "%") "") (ssadd (entlast) ss_slope)
+              (command "_.BLOCK" bname "0,0,0" ss_slope "") (command "_.INSERT" bname p1 "1" "1" (rtos (/ (* ang 180.0) pi) 2 2))
+              (setvar "OSMODE" old_os) (setvar "CMDECHO" old_echo) (princ "\nSlope Block Created.")))))))) (princ))
+
+;; --------------------------------------------------------------------
+;;  4. CONTOUR ENGINE
+;; --------------------------------------------------------------------
+
+(defun sep_import_contours (/ d_file bname ss i ent ed val last_ss old_echo startpt lay dist len pt next_block_name ss_block zmin zmax rgb use_heat ans etype ss_old j lname ldata z)
+  (setq d_file (getfiled "Select Contour DXF" (sep_fix_path _SEP_LAST_DIR) "dxf" 0))
+  (if (not d_file) (exit)) (setq _SEP_LAST_DIR (vl-filename-directory d_file) bname (vl-filename-base d_file))
+  (initget "Yes No") (setq ans (getkword "\nApply Heatmap? [Yes/No] <Yes>: ")) (if (or (not ans) (= ans "Yes")) (setq use_heat T) (setq use_heat nil))
+  (setq old_echo (getvar "CMDECHO")) (setvar "CMDECHO" 0) (sep_load_lt "DASHDOT2") (sep_load_lt "DASHED2")
+  (foreach l '("contour-exist maj" "contour-exist min") (if (not (tblsearch "LAYER" l)) (entmakex (list '(0 . "LAYER") '(100 . "AcDbSymbolTableRecord") '(100 . "AcDbLayerTableRecord") (cons 2 l) '(70 . 0) (cons 62 2)))))
+  (command "_.LAYER" "_C" "2" "contour-exist maj,contour-exist min" "_LT" "DASHDOT2" "contour-exist maj" "_LT" "DASHED2" "contour-exist min" "")
+  (setq next_block_name (strcat "CONTOURS_" bname)) (setq ss_old (ssget "X" (list '(0 . "INSERT") (cons 2 next_block_name)))) (if ss_old (progn (setq j 0) (while (< j (sslength ss_old)) (entdel (ssname ss_old j)) (setq j (1+ j)))))
+  (command "_.INSERT" d_file '(0 0 0) 12 12 0) (setq ent (entlast)) (command "_.EXPLODE" ent) (command "_.PURGE" "_B" bname "_N")
+  (setq ss (ssget "X" (list '(0 . "*POLYLINE,LINE") '(-4 . "<NOT") '(8 . "contour-exist*") '(-4 . "NOT>")))) (setq ss_block (ssadd))
+  (if ss (progn (setq i 0 zmin 1e99 zmax -1e99) (while (< i (sslength ss)) (setq z (/ (caddr (vlax-curve-getStartPoint (ssname ss i))) 12.0)) (if (< z zmin) (setq zmin z)) (if (> z zmax) (setq zmax z)) (setq i (1+ i)))
+      (setq i 0) (while (< i (sslength ss)) (setq ent (ssname ss i) ed (entget ent) etype (cdr (assoc 0 ed)) val (/ (caddr (vlax-curve-getStartPoint ent)) 12.0)) (if use_heat (setq rgb (sep_get_dynamic_rgb val zmin zmax)) (setq rgb nil)) (if (equal 0.0 (rem (abs val) 5.0) 0.001) (setq lay "contour-exist maj") (setq lay "contour-exist min")) (command "_.MOVE" ent "" '(0 0 0) '(0 0 1e99)) (command "_.MOVE" ent "" '(0 0 0) '(0 0 -1e99)) (if (and (= etype "POLYLINE") (= 8 (logand 8 (cdr (assoc 70 ed))))) (progn (command "_.EXPLODE" ent) (setq last_ss (ssget "P")) (command "_.PEDIT" (ssname last_ss 0) "_Y" "_J" last_ss "" "_L" "_ON" "")) (command "_.PEDIT" ent "_Y" "_L" "_ON" "")) (setq ent (entlast) ed (entget ent)) (setq ed (subst (cons 8 lay) (assoc 8 ed) ed)) (if rgb (if (assoc 420 ed) (setq ed (subst (cons 420 rgb) (assoc 420 ed) ed)) (setq ed (append ed (list (cons 420 rgb))))) (if (assoc 62 ed) (setq ed (subst '(62 . 256) (assoc 62 ed) ed)))) (if (assoc 48 ed) (setq ed (subst '(48 . 50.0) (assoc 48 ed) ed)) (setq ed (append ed '((48 . 50.0))))) (entmod ed) (ssadd ent ss_block) (setq len (vlax-curve-getDistAtParam ent (vlax-curve-getEndParam ent))) (if (= lay "contour-exist maj") (progn (setq dist 300.0) (while (< dist len) (setq pt (vlax-curve-getPointAtDist ent dist)) (ssadd (sep_make_contour_masked_txt (list (car pt) (cadr pt) 0.0) (rtos val 2 0) lay rgb) ss_block) (setq dist (+ dist 600.0)))) (progn (setq pt (vlax-curve-getPointAtDist ent (* len 0.1))) (ssadd (sep_make_contour_masked_txt (list (car pt) (cadr pt) 0.0) (rtos val 2 0) lay rgb) ss_block) (setq pt (vlax-curve-getPointAtDist ent (* len 0.9))) (ssadd (sep_make_contour_masked_txt (list (car pt) (cadr pt) 0.0) (rtos val 2 0) lay rgb) ss_block))) (setq i (1+ i))) (if (tblsearch "BLOCK" next_block_name) (command "_.BLOCK" next_block_name "_Y" '(0 0 0) ss_block "") (command "_.BLOCK" next_block_name '(0 0 0) ss_block "")) (command "_.INSERT" next_block_name '(0 0 0) 1 1 0) (entmod (subst (cons 8 "contour-exist maj") (assoc 8 (entget (entlast))) (entget (entlast)))) (setq ldata (tblnext "LAYER" T)) (while ldata (setq lname (cdr (assoc 2 ldata))) (if (wcmatch (strcase lname) "POLYLINE_*") (vl-cmdf "_.LAYDEL" "_N" lname "" "_Y")) (setq ldata (tblnext "LAYER"))) (command "_.PURGE" "_A" "*" "_N"))) (setvar "CMDECHO" old_echo) (princ))
+
+;; --------------------------------------------------------------------
+;;  5. POINT & IMAGE CORE
+;; --------------------------------------------------------------------
+
+(defun sep_format_elev (z / v v_in total ft inch res p) (setq v z p _SEP_PREC) (if (= _SEP_FMT "F") (setq res (strcat (rtos (if _SEP_UNITS_FEET v (/ v 12.0)) 2 p) "'")) (progn (setq v_in (if _SEP_UNITS_FEET (* v 12.0) v) total (fix (+ v_in 0.5)) ft (/ total 12) inch (- total (* ft 12))) (setq res (strcat (itoa ft) "' - " (itoa inch) "\"")))) (strcat (if _SEP_PRE _SEP_PRE "") res (if _SEP_SUF _SEP_SUF "")))
+(defun sep_make_mleader (arrow_pt txt th lbl_lay style rgb / en ed dogleg_pt) (setq dogleg_pt (list (+ (car arrow_pt) (* th 1.5)) (+ (cadr arrow_pt) (* th 1.5)) 0.0)) (command "_.MLEADER" "_non" arrow_pt "_non" dogleg_pt txt) (while (> (getvar "CMDACTIVE") 0) (command "")) (setq en (entlast)) (if (and en (setq ed (entget en)) (= (cdr (assoc 0 ed)) "MULTILEADER")) (progn (if (and rgb _SEP_HEATMAP) (if (assoc 420 ed) (setq ed (subst (cons 420 rgb) (assoc 420 ed) ed)) (setq ed (append ed (list (cons 420 rgb))))) (setq ed (append (vl-remove-if '(lambda (x) (= (car x) 420)) ed) (list (cons 62 256))))) (if (assoc 304 ed) (setq ed (subst (cons 304 (strcat "\\H" (rtos th 2 4) ";" txt)) (assoc 304 ed) ed))) (setq ed (subst '(40 . 1.0) (assoc 40 ed) ed)) (setq ed (subst (cons 41 th) (assoc 41 ed) ed)) (setq ed (subst (cons 44 th) (assoc 44 ed) ed)) (setq ed (subst (cons 140 th) (assoc 140 ed) ed)) (setq ed (subst '(146 . 2) (assoc 146 ed) ed)) (setq ed (subst '(147 . 2) (assoc 147 ed) ed)) (entmod ed) (entupd en))))
+(defun sep_run_label (/ ss i ed pt_lay pt z zmin zmax pts th style arm_h old_os old_echo rgb txt sl ll c_block)
+  (setq th _SEP_TH style _SEP_STYLE arm_h (* th 0.75)) (setq ss (if (and _SEP_FILTER_LAYER (/= _SEP_FILTER_LAYER "")) (ssget "X" (list '(0 . "POINT") (cons 8 (strcat _SEP_ELEV_LAYER _SEP_FILTER_LAYER)))) (ssget "X" (list '(0 . "POINT") (cons 8 (strcat _SEP_ELEV_LAYER "*")))))) (if (not ss) (progn (alert "No points found.") (exit))) (setq i 0 zmin 1e99 zmax -1e99 pts '()) (while (< i (sslength ss)) (setq ed (entget (ssname ss i)) pt (cdr (assoc 10 ed)) pt_lay (cdr (assoc 8 ed)) z (caddr pt)) (if (if _SEP_ZMIN (>= z _SEP_ZMIN) T) (progn (setq pts (cons (list pt pt_lay) pts)) (if (< z zmin) (setq zmin z)) (if (> z zmax) (setq zmax z)))) (setq i (1+ i))) (setq old_os (getvar "OSMODE") old_echo (getvar "CMDECHO")) (setvar "OSMODE" 0) (setvar "CMDECHO" 0) (setq c_block "SEP_CARET_BLOCK") (if (tblsearch "BLOCK" c_block) (command "_.PURGE" "_B" c_block "_N")) (entmake (list '(0 . "BLOCK") (cons 2 c_block) '(70 . 0) (cons 10 '(0 0 0)))) (entmake (list '(0 . "LINE") (cons 8 "0") (cons 10 (list (- th) (* th 0.75) 0.0)) (cons 11 '(0.0 0.0 0.0)))) (entmake (list '(0 . "LINE") (cons 8 "0") (cons 10 (list th (* th 0.75) 0.0)) (cons 11 '(0.0 0.0 0.0)))) (entmake '((0 . "ENDBLK"))) (foreach item pts (setq p (car item) p_lay (cadr item) z (caddr p) rgb (if _SEP_HEATMAP (sep_get_dynamic_rgb z zmin zmax) nil) txt (sep_format_elev z)) (setq sl (strcat p_lay "_SYMBOL") ll (strcat p_lay "_LABEL")) (foreach l (list sl ll) (if (not (tblsearch "LAYER" l)) (entmakex (list '(0 . "LAYER") '(100 . "AcDbSymbolTableRecord") '(100 . "AcDbLayerTableRecord") (cons 2 l) (cons 62 1) '(70 . 0))))) (if (= _SEP_MODE "M") (sep_make_mleader (list (car p) (cadr p) 0.0) txt th ll style rgb) (progn (entmakex (append (list '(0 . "INSERT") (cons 8 sl) (cons 2 c_block) (cons 10 (list (car p) (cadr p) 0.0)) '(41 . 1.0) '(42 . 1.0) '(43 . 1.0)) (if rgb (list (cons 420 rgb)) (list (cons 62 256))))) (entmakex (append (list '(0 . "MTEXT") '(100 . "AcDbEntity") (cons 8 ll) '(100 . "AcDbMText") (cons 10 (list (car p) (+ (cadr p) arm_h (* th 0.3)) 0.0)) (cons 40 th) (cons 7 style) (cons 71 8) (cons 1 txt)) (if rgb (list (cons 420 rgb)) (list (cons 62 256)))))))) (setvar "OSMODE" old_os) (setvar "CMDECHO" old_echo) (princ))
+
+(defun sep_import_dxf_loop (/ d_file old_echo) (setq d_file (getfiled "Select DXF" (sep_fix_path _SEP_LAST_DIR) "dxf" 0)) (if (not d_file) (exit)) (setq _SEP_LAST_DIR (vl-filename-directory d_file) old_echo (getvar "CMDECHO")) (setvar "CMDECHO" 0) (command "_.INSERT" d_file '(0 0 0) 1 1 0) (command "_.EXPLODE" (entlast)) (setvar "CMDECHO" old_echo) (princ))
+
+(defun sep_import_image (/ f_path f_name ins_pt sc_fac old_echo) (setq f_path (getfiled "Select Image" (sep_fix_path _SEP_LAST_DIR) "jpg;png;tif;bmp" 0)) (if (not f_path) (exit)) (setq _SEP_LAST_DIR (vl-filename-directory f_path)) (setq ins_pt (getpoint "\nInsertion Point <0,0>: ")) (if (not ins_pt) (setq ins_pt '(0 0 0))) (setq sc_fac (getreal "\nScale <1.0>: ")) (if (not sc_fac) (setq sc_fac 1.0)) (setq old_echo (getvar "CMDECHO")) (setvar "CMDECHO" 0) (if (not (tblsearch "LAYER" "SURV_REF_IMAGE")) (entmakex (list '(0 . "LAYER") '(100 . "AcDbSymbolTableRecord") '(100 . "AcDbLayerTableRecord") (cons 2 "SURV_REF_IMAGE") (cons 62 8) '(70 . 0)))) (command "._-IMAGE" "_Attach" f_path ins_pt sc_fac "0") (command "._CHANGE" (entlast) "" "_P" "_LA" "SURV_REF_IMAGE" "") (command "._DRAWORDER" (entlast) "" "_Back") (command "._-IMAGEADJUST" (entlast) "" "_Fade" "50") (setvar "CMDECHO" old_echo) (princ))
+
+(defun sep_align_image (/ ent p1 p2 d1 d2 old_echo) (princ "\nSelect Image: ") (setq ent (ssget "_+.:E:S" '((0 . "IMAGE")))) (if ent (progn (setq ent (ssname ent 0) p1 (getpoint "\nPt 1 ON IMAGE: ") d1 (getpoint p1 "\nPt 1 CAD: ") p2 (getpoint "\nPoint 2 ON IMAGE: ") d2 (getpoint p2 "\nPoint 2 CAD: ")) (setq old_echo (getvar "CMDECHO")) (setvar "CMDECHO" 1) (command "_.ALIGN" ent "" p1 d1 p2 d2 "" "_Y") (setvar "CMDECHO" old_echo))) (princ))
+
+;; --------------------------------------------------------------------
+;;  6. MANAGEMENT COMMANDS
+;; --------------------------------------------------------------------
+
+(defun c:SURVEY_SYNC (/ ss i pt z txt lab_ss en ed search_dist) (setq search_dist 6.0) (setq ss (ssget "X" '((0 . "POINT")))) (if ss (progn (setq i 0) (while (< i (sslength ss)) (setq pt (cdr (assoc 10 (entget (ssname ss i)))) z (caddr pt) txt (sep_format_elev z) lab_ss (ssget "C" (list (- (car pt) search_dist) (- (cadr pt) search_dist)) (list (+ (car pt) search_dist) (+ (cadr pt) search_dist)) (list '(0 . "MULTILEADER,MTEXT") (cons 8 (strcat _SEP_ELEV_LAYER "*"))))) (if lab_ss (progn (setq en (ssname lab_ss 0) ed (entget en)) (if (= (cdr (assoc 0 ed)) "MULTILEADER") (entmod (subst (cons 304 (strcat "\\H6.0;" txt)) (assoc 304 ed) ed))) (if (= (cdr (assoc 0 ed)) "MTEXT") (entmod (subst (cons 1 txt) (assoc 1 ed) ed))))) (setq i (1+ i))) (princ (strcat "\nSynced.")))) (princ))
+
+(defun c:SURVEY_CONSOLIDATE (/ ss base master_bname) (setq base _SEP_ELEV_LAYER master_bname (strcat base "_MASTER")) (setq ss (ssget "X" (list '(0 . "MULTILEADER,INSERT,MTEXT") (cons 8 (strcat base "*"))))) (if (not ss) (progn (alert "No labels found.") (exit))) (if (not (tblsearch "LAYER" master_bname)) (entmakex (list '(0 . "LAYER") '(100 . "AcDbSymbolTableRecord") '(100 . "AcDbLayerTableRecord") (cons 2 master_bname) (cons 62 7) '(70 . 0)))) (if (tblsearch "BLOCK" master_bname) (command "_.BLOCK" master_bname "_Y" '(0 0 0) ss "") (command "_.BLOCK" master_bname '(0 0 0) ss "")) (command "_.INSERT" master_bname '(0 0 0) 1 1 0) (entmod (subst (cons 8 master_bname) (assoc 8 (entget (entlast))) (entget (entlast)))) (princ "\nConsolidated.") (princ))
+
+(defun c:SURVEY_ZSHIFT (/ ss i en ed pt shift) (setq shift (getreal "\nEnter elevation shift: ")) (if (and shift (setq ss (ssget "X" '((0 . "POINT"))))) (progn (setq i 0) (while (< i (sslength ss)) (setq en (ssname ss i) ed (entget en) pt (cdr (assoc 10 ed))) (entmod (subst (cons 10 (list (car pt) (cadr pt) (+ (caddr pt) shift))) (assoc 10 ed) ed)) (setq i (1+ i))) (alert "Shifted. Run PROCESS to update labels."))) (princ))
+
+(defun c:SURVEY_UNDO () (setq ss (ssget "X" (list '(0 . "MULTILEADER,MTEXT,INSERT") (cons 8 (strcat _SEP_ELEV_LAYER "*"))))) (if ss (progn (setq i 0) (while (< i (sslength ss)) (entdel (ssname ss i)) (setq i (1+ i))) (princ "\nRemoved."))) (princ))
+
+(defun sep_undo_selective (filter_str / ss i) (setq filter_str (if (or (not filter_str) (= filter_str "")) "*" filter_str)) (setq ss (ssget "X" (list '(0 . "MULTILEADER,MTEXT,INSERT") (cons 8 (strcat _SEP_ELEV_LAYER filter_str "*")) '(-4 . "<NOT") (cons 8 (strcat _SEP_ELEV_LAYER "_MASTER")) '(-4 . "NOT>")))) (if ss (progn (setq i 0) (while (< i (sslength ss)) (entdel (ssname ss i)) (setq i (1+ i))) (princ "\nCleared."))))
+
+(defun sep_write_dcl (/ f p) (setq p (strcat (getenv "TEMP") "\\survey_v25.dcl")) (setq f (open p "w")) (write-line "survey_main : dialog { label = \"Survey Suite v25.5\";" f) (write-line " : row { : boxed_radio_column { label = \"Units\"; : radio_button { label = \"Inches\"; key = \"rb_in\"; } : radio_button { label = \"Feet\"; key = \"rb_ft\"; } }" f) (write-line " : boxed_radio_column { label = \"Format\"; : radio_button { label = \"Architectural\"; key = \"rb_arch\"; } : radio_button { label = \"Decimal\"; key = \"rb_decft\"; } } }" f) (write-line " : row { : boxed_column { label = \"Label Settings\"; : boxed_radio_row { label = \"Style\"; : radio_button { label = \"Caret\"; key = \"rb_caret\"; } : radio_button { label = \"Leader\"; key = \"rb_ml\"; } } : row { : text { label = \"Height:\"; } : edit_box { key = \"eb_th\"; width = 6; } : text { label = \"Prec:\"; } : edit_box { key = \"eb_prec\"; width = 4; } } }" f) (write-line " : boxed_column { label = \"Text Customization\"; : row { : text { label = \"Prefix:\"; } : edit_box { key = \"eb_pre\"; } } : row { : text { label = \"Suffix:\"; } : edit_box { key = \"eb_suf\"; } } } }" f) (write-line " : boxed_column { label = \"Filtering\"; : row { : text { label = \"Layer Suffix:\"; } : edit_box { key = \"eb_lay\"; } } : row { : text { label = \"Min Z:\"; } : edit_box { key = \"eb_zmin\"; } } }" f) (write-line " : list_box { label = \"Text Style\"; key = \"lb_style\"; width = 25; height = 3; }" f) (write-line " : toggle { label = \"Enable True Color Heatmap (Points only)\"; key = \"tg_heat\"; }" f) (write-line " : spacer { height = 1; } : button { key = \"btn_run\"; label = \"PROCESS POINT LABELS\"; is_default = true; }" f) (write-line " : row { : button { key = \"btn_import\"; label = \"Import DXF Points\"; } : button { key = \"btn_cont\"; label = \"Import DXF Contours\"; } }" f) (write-line " : row { : button { key = \"btn_img\"; label = \"Attach Image\"; } : button { key = \"btn_align\"; label = \"Align Image\"; } }" f) (write-line " : row { : button { key = \"btn_slope\"; label = \"SLOPE BLOCK TOOL\"; } }" f) (write-line " : boxed_column { label = \"Smart Asset Tool\"; " f) (write-line "   : popup_list { label = \"Select Asset:\"; key = \"lb_asset\"; list = \"Downspout\\nMeter\\nIrrigation Box\\nLight\\nOutlet\\nVent\\nSiding Change\"; } " f) (write-line "   : button { key = \"btn_asset\"; label = \"PLACE ASSET (2-CLICKS)\"; } }" f) (write-line " : row { : button { key = \"btn_sync\"; label = \"Sync Elevs\"; } : button { key = \"btn_undo\"; label = \"Remove Labels\"; } }" f) (write-line " : button { key = \"btn_close\"; label = \"Close\"; is_cancel = true; } }" f) (close f) p)
+
+(defun c:SURVEY (/ action slist idx cur dcl_id filter_str ss_prev ans dcl_path) (sep_init_globals) (setq dcl_path (sep_write_dcl)) (setq dcl_id (load_dialog dcl_path)) (if (not (new_dialog "survey_main" dcl_id)) (exit)) (if _SEP_UNITS_FEET (set_tile "rb_ft" "1") (set_tile "rb_in" "1")) (if (= _SEP_FMT "F") (set_tile "rb_decft" "1") (set_tile "rb_arch" "1")) (if (= _SEP_MODE "M") (set_tile "rb_ml" "1") (set_tile "rb_caret" "1")) (set_tile "eb_th" (rtos _SEP_TH 2 2)) (set_tile "eb_prec" (itoa _SEP_PREC)) (set_tile "eb_pre" _SEP_PRE) (set_tile "eb_suf" _SEP_SUF) (set_tile "eb_lay" _SEP_FILTER_LAYER) (set_tile "tg_heat" (if _SEP_HEATMAP "1" "0")) (setq slist (sep_style_list) idx 0 cur 0) (start_list "lb_style") (foreach s slist (add_list s) (if (= (strcase s) (strcase _SEP_STYLE)) (setq cur idx)) (setq idx (1+ idx))) (end_list) (set_tile "lb_style" (itoa cur)) (set_tile "lb_asset" _SEP_ASSET_IDX)
+  (action_tile "btn_run" "(progn (setq _SEP_UNITS_FEET (= (get_tile \"rb_ft\") \"1\") _SEP_FMT (if (= (get_tile \"rb_decft\") \"1\") \"F\" \"A\") _SEP_MODE (if (= (get_tile \"rb_ml\") \"1\") \"M\" \"C\") _SEP_TH (distof (get_tile \"eb_th\") 2) _SEP_PREC (atoi (get_tile \"eb_prec\")) _SEP_PRE (get_tile \"eb_pre\") _SEP_SUF (get_tile \"eb_suf\") _SEP_FILTER_LAYER (get_tile \"eb_lay\") _SEP_ZMIN (distof (get_tile \"eb_zmin\") 2) _SEP_HEATMAP (= (get_tile \"tg_heat\") \"1\") _SEP_STYLE (nth (atoi (get_tile \"lb_style\")) slist)) (done_dialog) (setq action \"Run\"))")
+  (action_tile "btn_import" "(progn (done_dialog) (setq action \"Import\"))") (action_tile "btn_cont" "(progn (done_dialog) (setq action \"Contours\"))") (action_tile "btn_img" "(progn (done_dialog) (setq action \"Image\"))") (action_tile "btn_align" "(progn (done_dialog) (setq action \"Align\"))") (action_tile "btn_slope" "(progn (done_dialog) (setq action \"Slope\"))") (action_tile "btn_asset" "(progn (setq _SEP_ASSET_IDX (get_tile \"lb_asset\")) (done_dialog) (setq action \"Asset\"))") (action_tile "btn_sync" "(progn (done_dialog) (setq action \"Sync\"))") (action_tile "btn_undo" "(progn (done_dialog) (setq action \"Undo\"))")
+  (start_dialog) (unload_dialog dcl_id)
+  (cond ((= action "Run") (setq filter_str (if (or (not _SEP_FILTER_LAYER) (= _SEP_FILTER_LAYER "")) "*" _SEP_FILTER_LAYER)) (setq ss_prev (ssget "X" (list '(0 . "MULTILEADER,MTEXT,INSERT") (cons 8 (strcat _SEP_ELEV_LAYER filter_str "*")) '(-4 . "<NOT") (cons 8 (strcat _SEP_ELEV_LAYER "_MASTER")) '(-4 . "NOT>")))) (if ss_prev (progn (initget "Replace Append Cancel") (setq ans (getkword "\nExisting labels found. [R]eplace, [A]ppend, or [C]ancel? <Replace>: ")) (cond ((or (not ans) (= ans "Replace")) (sep_undo_selective _SEP_FILTER_LAYER) (sep_run_label)) ((= ans "Append") (sep_run_label)) (T (princ "\nCancelled.")))) (sep_run_label)))
+    ((= action "Image") (sep_import_image)) ((= action "Align") (sep_align_image)) ((= action "Import") (sep_import_dxf_loop)) ((= action "Contours") (sep_import_contours)) ((= action "Slope") (sep_slope_tool)) ((= action "Asset") (sep_asset_callout _SEP_ASSET_IDX)) ((= action "Sync") (c:SURVEY_SYNC)) ((= action "Undo") (c:SURVEY_UNDO))) (princ))
+
+(princ "\nSurvey Suite v25.5 Loaded. Type SURVEY to start.") (princ)
